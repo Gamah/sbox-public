@@ -60,6 +60,22 @@ public sealed class VideoWriter : IDisposable
 		public bool Transparency;
 
 		/// <summary>
+		/// Record the game's sound into the video, in step with the frames however long each takes to render. Until the
+		/// writer is finished, the game clock holds until the first frame is added, then advances
+		/// <c>1 / (FrameRate × TicksPerFrame)</c> seconds per engine frame instead of by real time, each
+		/// <see cref="AddFrame(ReadOnlySpan{byte}, TimeSpan?)"/> mixes one frame of sound into the file, and the speakers
+		/// are silent. Frames are expected at a steady <see cref="FrameRate"/>. Refused as
+		/// a client in a network session, with other players connected, or when the output device's mix isn't stereo at
+		/// 4 bytes a sample. One writer at a time.
+		/// </summary>
+		internal bool GameAudio;
+
+		/// <summary>
+		/// With <see cref="GameAudio"/>: engine frames rendered per video frame, such as sub-frames blended for motion blur. 0 means 1.
+		/// </summary>
+		internal int TicksPerFrame;
+
+		/// <summary>
 		/// Can this container support the codec.
 		/// </summary>
 		public bool IsCodecSupported()
@@ -196,6 +212,7 @@ public sealed class VideoWriter : IDisposable
 
 	private CVideoRecorder native;
 	private Task finishTask;
+	private SteppedCapture gameAudio;
 
 	// Audio samples arrive on the audio thread, so native is only touched under this lock.
 	private readonly Lock _lock = new();
@@ -272,6 +289,19 @@ public sealed class VideoWriter : IDisposable
 			Dispose();
 			throw new InvalidOperationException( "Failed to initialize the video encoder." );
 		}
+
+		if ( config.GameAudio )
+		{
+			try
+			{
+				gameAudio = new SteppedCapture( this, frameRate, Math.Max( 1, config.TicksPerFrame ) );
+			}
+			catch
+			{
+				Dispose();
+				throw;
+			}
+		}
 	}
 
 	internal static void ValidateConfig( Config config )
@@ -282,6 +312,7 @@ public sealed class VideoWriter : IDisposable
 		if ( config.Bitrate is < 0 or > MaxBitrate ) throw new ArgumentOutOfRangeException( nameof( config.Bitrate ) );
 		if ( !Enum.IsDefined( config.Preset ) ) throw new ArgumentOutOfRangeException( nameof( config.Preset ) );
 		if ( !Enum.IsDefined( config.AudioCodec ) ) throw new ArgumentOutOfRangeException( nameof( config.AudioCodec ) );
+		if ( config.TicksPerFrame < 0 ) throw new ArgumentOutOfRangeException( nameof( config.TicksPerFrame ) );
 		if ( !config.IsCodecSupported() )
 			throw new ArgumentException( $"{config.Container} container does not support {config.Codec} codec", nameof( config ) );
 	}
@@ -296,6 +327,16 @@ public sealed class VideoWriter : IDisposable
 	/// </summary>
 	public void Dispose()
 	{
+		// Game audio's last frames are mixed on the main thread, before the recorder goes
+		if ( gameAudio is not null && (!ThreadSafe.IsMainThread || ThreadSafe.IsRenderThread) )
+		{
+			GC.SuppressFinalize( this );
+			MainThread.Queue( Dispose );
+			return;
+		}
+
+		gameAudio?.Dispose();
+
 		CVideoRecorder recorder;
 		lock ( _lock )
 		{
@@ -318,11 +359,33 @@ public sealed class VideoWriter : IDisposable
 			if ( finishTask is not null ) return finishTask;
 			if ( !native.IsValid ) return Task.CompletedTask;
 
+			GC.SuppressFinalize( this );
+			if ( gameAudio is not null ) return finishTask = FinishWithGameAudio();
+
 			var recorder = native;
 			native = IntPtr.Zero;
-			GC.SuppressFinalize( this );
 			return finishTask = Task.Run( () => recorder.Destroy() );
 		}
+	}
+
+	/// <summary>
+	/// Mixes the sound of frames already added on the main thread, then finalizes. The recorder stays open for
+	/// that sound, but <see cref="finishTask"/> being set already rejects further frames.
+	/// </summary>
+	private async Task FinishWithGameAudio()
+	{
+		var mixed = new TaskCompletionSource( TaskCreationOptions.RunContinuationsAsynchronously );
+		MainThread.Queue( () => { try { gameAudio.Dispose(); } finally { mixed.SetResult(); } } );
+		await mixed.Task;
+
+		CVideoRecorder recorder;
+		lock ( _lock )
+		{
+			recorder = native;
+			native = IntPtr.Zero;
+		}
+
+		if ( recorder.IsValid ) await Task.Run( () => recorder.Destroy() );
 	}
 
 	/// <summary>
@@ -344,7 +407,7 @@ public sealed class VideoWriter : IDisposable
 
 		lock ( _lock )
 		{
-			if ( !native.IsValid )
+			if ( !native.IsValid || finishTask is not null )
 				return false;
 
 			fixed ( byte* dataPtr = data )
@@ -352,6 +415,8 @@ public sealed class VideoWriter : IDisposable
 				native.AddVideoFrame( (IntPtr)dataPtr, mcs );
 			}
 
+			// Under the lock, so a frame encoded before FinishAsync always has its sound mixed
+			gameAudio?.FrameAdded();
 			return true;
 		}
 	}
